@@ -9,13 +9,17 @@ import com.example.shalatku.data.PrayerLogDao
 import com.example.shalatku.data.PrayerLogEntry
 import com.example.shalatku.data.PrayerRepository
 import com.example.shalatku.data.RoundSizeRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import retrofit2.HttpException
+import java.io.IOException
 import java.time.LocalDate
 
 /**
@@ -55,6 +59,7 @@ class ShalatkuViewModel(
                 // failure here currently crashes the app. Add a .catch { } operator
                 // (see PrayerLogDao.observeByDates below for the pattern) that updates
                 // _uiState.errorMessage instead of letting the exception propagate.
+                .catch { _uiState.update { it.copy(errorMessage = "Gagal membaca catatan shalat hari ini.") } }
                 .collect { entries ->
                     val done = entries.filter { it.isDone }.map { it.prayerName }
                     _uiState.update { it.copy(donePrayers = done) }
@@ -66,6 +71,7 @@ class ShalatkuViewModel(
             val dates = last7Days.reversed()
             dao.observeByDates(dates)
                 // TODO(Exam Task 1): same gap as observeByDate above -- add error handling.
+                .catch { _uiState.update { it.copy(errorMessage = "Gagal membaca riwayat shalat.") } }
                 .collect { entries ->
                     val doneSet = entries.filter { it.isDone }.map { it.prayerName to it.date }.toSet()
                     val cells = _uiState.value.prayers.flatMapIndexed { prayerIndex, prayer ->
@@ -146,7 +152,13 @@ class ShalatkuViewModel(
             // TODO(Exam Task 1): no error handling -- a Room write failure here
             // currently crashes the app. Wrap this in a try/catch and update
             // _uiState.errorMessage on failure instead.
-            dao.upsert(PrayerLogEntry(prayerName = name, date = today, isDone = !isCurrentlyDone))
+            try {
+                dao.upsert(PrayerLogEntry(prayerName = name, date = today, isDone = !isCurrentlyDone))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = "Gagal menyimpan status shalat.") }
+            }
         }
     }
 
@@ -154,7 +166,13 @@ class ShalatkuViewModel(
     private fun clearPrayers() {
         viewModelScope.launch {
             // TODO(Exam Task 1): same gap as togglePrayer above -- add error handling.
-            dao.clearDate(today)
+            try {
+                dao.clearDate(today)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = "Gagal menghapus catatan hari ini.") }
+            }
         }
     }
 
@@ -238,18 +256,30 @@ class ShalatkuViewModel(
     private fun loadPrayers() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            val madhab = _uiState.value.madhab
-            val method = _uiState.value.calculationMethod
-            val location = locationProvider.getLastLocation() ?: LocationProvider.FALLBACK_LOCATION
-            val locName = locationProvider.getLocationName(location.first, location.second)
-            val prayers = repository.getPrayersFromApi(location.first, location.second, method, madhab)
-            _uiState.update {
-                it.copy(
-                    prayers = prayers,
-                    locationCoords = location,
-                    locationName = locName,
-                    isLoading = false
-                )
+            try {
+                val madhab = _uiState.value.madhab
+                val method = _uiState.value.calculationMethod
+                val location = locationProvider.getLastLocation() ?: LocationProvider.FALLBACK_LOCATION
+                val locName = locationProvider.getLocationName(location.first, location.second)
+                val prayers = repository.getPrayersFromApi(location.first, location.second, method, madhab)
+                _uiState.update {
+                    it.copy(
+                        prayers = prayers,
+                        locationCoords = location,
+                        locationName = locName,
+                        isLoading = false
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        prayers = repository.getFallbackPrayers(),
+                        isLoading = false,
+                        errorMessage = errorText(e)
+                    )
+                }
             }
         }
     }
@@ -265,19 +295,32 @@ class ShalatkuViewModel(
      */
     private fun refreshLocation() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isUpdatingLocation = true) }
-            val location = locationProvider.getLastLocation() ?: LocationProvider.FALLBACK_LOCATION
-            val locName = locationProvider.getLocationName(location.first, location.second)
-            val madhab = _uiState.value.madhab
-            val method = _uiState.value.calculationMethod
-            val prayers = repository.getPrayersFromApi(location.first, location.second, method, madhab)
-            _uiState.update {
-                it.copy(
-                    prayers = prayers,
-                    locationCoords = location,
-                    locationName = locName,
-                    isUpdatingLocation = false
-                )
+            _uiState.update { it.copy(isUpdatingLocation = true, errorMessage = null) }
+            try {
+                val location = locationProvider.getLastLocation() ?: LocationProvider.FALLBACK_LOCATION
+                val locName = locationProvider.getLocationName(location.first, location.second)
+                val madhab = _uiState.value.madhab
+                val method = _uiState.value.calculationMethod
+                val prayers = repository.getPrayersFromApi(location.first, location.second, method, madhab)
+                _uiState.update {
+                    it.copy(
+                        prayers = prayers,
+                        locationCoords = location,
+                        locationName = locName,
+                        isUpdatingLocation = false
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        // Keep the schedule already on screen; use the fallback only if it is empty.
+                        prayers = it.prayers.ifEmpty { repository.getFallbackPrayers() },
+                        isUpdatingLocation = false,
+                        errorMessage = errorText(e)
+                    )
+                }
             }
         }
     }
@@ -292,9 +335,23 @@ class ShalatkuViewModel(
      */
     private fun loadQibla() {
         viewModelScope.launch {
-            val location = locationProvider.getLastLocation() ?: LocationProvider.FALLBACK_LOCATION
-            val direction = repository.getQiblaDirection(location.first, location.second)
-            _uiState.update { it.copy(qiblaDirection = direction) }
+            _uiState.update { it.copy(errorMessage = null) }
+            try {
+                val location = locationProvider.getLastLocation() ?: LocationProvider.FALLBACK_LOCATION
+                val direction = repository.getQiblaDirection(location.first, location.second)
+                _uiState.update { it.copy(qiblaDirection = direction) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = errorText(e)) }
+            }
         }
+    }
+
+    /** Turns an exception from a network or location call into a message for the user. */
+    private fun errorText(e: Exception): String = when (e) {
+        is IOException -> "Tidak bisa terhubung atau membaca data. Periksa koneksi internet."
+        is HttpException -> "Server bermasalah (kode ${e.code()}). Coba lagi nanti."
+        else -> "Terjadi kesalahan saat memuat data. Coba lagi."
     }
 }
